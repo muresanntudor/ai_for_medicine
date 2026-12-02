@@ -99,3 +99,49 @@ def compute_page_offsets(pages: list[PageText]) -> list[int]:
         offsets.append(position)
         position += len(page.plain_text()) + len(PAGE_SEPARATOR)
     return offsets
+
+class ChunkingConfig(BaseModel):
+    """Settings for chunking. Sizes are in tokens; until the embedding model is chosen,
+    one token is estimated as `char_per_token` characters."""
+    target_tokens: PositiveInt = 350        # aim for chunks about this big
+    max_tokens: PositiveInt = 512           # never bigger than this (usual embedding model limit)
+    overlap_tokens: NonNegativeInt = 50     # repeated from the previous chunk of the same section
+    min_tokens: NonNegativeInt = 100        # smaller chunks get merged into the next one
+    char_per_token: PositiveInt = 4         # temporary estimate, replaced by the real tokenizer later
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _check_sizes(self) -> "ChunkingConfig":
+        if not (self.min_tokens < self.target_tokens <= self.max_tokens):
+            raise ValueError("sizes must follow min < target <= max")
+        if not self.overlap_tokens < self.target_tokens:
+            raise ValueError("overlap must be smaller than target")
+        return self
+
+
+class Chunk(BaseModel):
+    """One piece of a document: what gets embedded, searched and cited."""
+    doc_id: str
+    chunk_index: NonNegativeInt             # position in the document (0, 1, 2, ...)
+    text: str                               # text with context header. This is what gets embedded
+    body: str                               # text without context header. This is what gets shown in citation pop-up
+    section_path: list[str]                 # ["Analizatorii", "Analizatorul olfactiv"]
+    page_start: PositiveInt
+    page_end: PositiveInt
+    page_label: str                         # "44" or "44–45"
+    char_start: NonNegativeInt              # position in the whole document's text
+    char_end: NonNegativeInt
+    extraction: Literal["text", "ocr"]      # "ocr" if any of its pages was OCR
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="after")
+    def _check_ranges(self) -> "Chunk":
+        if self.page_end < self.page_start:
+            raise ValueError("page_end must not be before page_start")
+        if self.char_end <= self.char_start:
+            raise ValueError("char_end must be after char_start")
+        if not self.body.strip():
+            raise ValueError("body must not be empty")
+        return self
