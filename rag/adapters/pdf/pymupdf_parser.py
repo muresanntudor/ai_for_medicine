@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import pymupdf
+from rag.adapters.pdf.contents import read_contents
 from rag.adapters.pdf.diacritics import fix_legacy_romanian, keep_text
 from rag.adapters.pdf.page_strategy import choose_extraction
 from rag.domain.models import Block, Line, OutlineEntry, PageText, ParsedDocument, compute_page_offsets
@@ -24,6 +25,10 @@ HEADING_RATIO = 1.3
 SUBHEADING_RATIO = 1.1
 # A bold block at body size is a subheading only if it is this short.
 MAX_BOLD_SUBHEADING_LINES = 2
+# A title glued on top of its paragraph is at most this many lines long.
+MAX_GLUED_TITLE_LINES = 2
+MAX_HEADING_WORDS = 8             # longest real heading in A367 has 8 words
+MIN_HEADING_WORD_LETTERS = 4      # a heading needs at least one real word ("ADP+Pi" is not)
 
 BlockKind = Literal["heading", "subheading", "paragraph"]
 
@@ -56,7 +61,8 @@ class PyMuPdfParser:
                     doc_id=doc_id,
                     title=_title(pdf, file_name, self._fix_text),
                     file_name=file_name,
-                    outline=_outline(pdf, self._fix_text),
+                    # The printed contents page is exact; the PDF's bookmarks are the fallback.
+                    outline=read_contents(pdf, self._fix_text) or _outline(pdf, self._fix_text),
                     pages=pages,
                     page_offsets=compute_page_offsets(pages),
                 )
@@ -93,6 +99,7 @@ def _block_kind(block: dict, body_size: float | None) -> BlockKind:
     """Decide if one text block (from page.get_text("dict")) is a heading,
     a subheading or a normal paragraph, from its font size and boldness.
 
+    0. text that cannot be a title       -> paragraph (see _looks_like_heading)
     1. at least 1.3x body size           -> heading
     2. at least 1.1x body size           -> subheading
     3. body size, ALL bold, 1-2 lines    -> subheading
@@ -105,6 +112,9 @@ def _block_kind(block: dict, body_size: float | None) -> BlockKind:
         if span["text"].strip()
     ]
     if not spans or body_size is None:
+        return "paragraph"
+
+    if not _looks_like_heading(_block_text(block)):
         return "paragraph"
 
     biggest = max(round(span["size"], 1) for span in spans)
@@ -139,10 +149,12 @@ def _build_page(
     empty blocks are dropped, and each block gets its kind from _block_kind.
     """
     blocks: list[Block] = []
+    raw_blocks = []
     for raw_block in _reading_order(page.get_text("dict")["blocks"], page.rect.width):
-        if raw_block["type"] != TEXT_BLOCK:
-            continue
+        if raw_block["type"] == TEXT_BLOCK:
+            raw_blocks += _split_glued_title(raw_block, body_size)
 
+    for raw_block in raw_blocks:
         lines: list[Line] = []
         for raw_line in raw_block["lines"]:
             text = fix_text("".join(span["text"] for span in raw_line["spans"])).strip()
@@ -199,3 +211,85 @@ def _reading_order(raw_blocks: list[dict], page_width: float) -> list[dict]:
         return column, y0
 
     return sorted(raw_blocks, key=key)
+
+
+def _block_text(block: dict) -> str:
+    """The raw text of one PyMuPDF block: spans glued per line, lines joined by a space."""
+    lines = []
+    for line in block["lines"]:
+        text = ""
+        for span in line["spans"]:
+            text += span["text"]
+        lines.append(text.strip())
+    return " ".join(lines).strip()
+
+
+def _looks_like_heading(text: str) -> bool:
+    """False for big/bold text that is clearly not a title.
+
+    A heading is short, does not end like a sentence, has at least one capital letter
+    and at least one real word. This keeps out bold sentences, exercise instructions,
+    page numbers, figure formulas ("ADP+Pi") and cut words ("utoevaluare").
+    """
+    if len(text.split()) > MAX_HEADING_WORDS:
+        return False
+    if text.endswith("."):
+        return False
+
+    has_capital = False
+    longest_word = 0
+    current_word = 0
+    for char in text:
+        if char.isupper():
+            has_capital = True
+        if char.isalpha():
+            current_word += 1
+            longest_word = max(longest_word, current_word)
+        else:
+            current_word = 0
+    return has_capital and longest_word >= MIN_HEADING_WORD_LETTERS
+
+
+def _split_glued_title(block: dict, body_size: float | None) -> list[dict]:
+    """A title printed on top of its paragraph, in the same block, becomes its own block.
+
+    Example: "1. Digestia și absorbția" (bold, big) followed by normal text in one block.
+    The first 1-2 lines must all be bold or big, the rest normal, and the top part must
+    look like a title. Any other block is returned unchanged, as a one-element list.
+    """
+    lines = []
+    for line in block["lines"]:
+        if _line_text(line):
+            lines.append(line)
+    if body_size is None or len(lines) < 2:
+        return [block]
+
+    title_lines = 0
+    while title_lines < len(lines) and _is_strong_line(lines[title_lines], body_size):
+        title_lines += 1
+    if title_lines == 0 or title_lines == len(lines) or title_lines > MAX_GLUED_TITLE_LINES:
+        return [block]
+
+    title = dict(block, lines=lines[:title_lines])
+    if not _looks_like_heading(_block_text(title)):
+        return [block]
+    rest = dict(block, lines=lines[title_lines:])
+    return [title, rest]
+
+
+def _is_strong_line(line: dict, body_size: float) -> bool:
+    """True if every piece of text on the line is bold or bigger than body text."""
+    for span in line["spans"]:
+        if not span["text"].strip():
+            continue
+        if not (_is_bold(span) or span["size"] >= body_size * SUBHEADING_RATIO):
+            return False
+    return True
+
+
+def _line_text(line: dict) -> str:
+    """The text of one PyMuPDF line, its spans glued together."""
+    text = ""
+    for span in line["spans"]:
+        text += span["text"]
+    return text.strip()
